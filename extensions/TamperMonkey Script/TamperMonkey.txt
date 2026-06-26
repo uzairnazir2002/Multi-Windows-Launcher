@@ -1,0 +1,940 @@
+// ==UserScript==
+// @name         ChatGPT Client Links (Open + Edit + Open N)
+// @namespace    https://local.user
+// @version      3.1.1
+// @description  Restores top-right client panel for ChatGPT: Open (COMMS + Drive + Extra), Edit (stored client data), Open N (open N instances). Adds stable IDs for router: tm_open_client_docs, tm_edit_client_data, tm_open_n_instances.
+// @match        https://chatgpt.com/*
+// @match        https://chat.openai.com/*
+// @match        https://docs.google.com/document/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_openInTab
+// @grant        GM_setClipboard
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  window.gcgr = { version: "stable", ready: false };
+  setTimeout(() => { window.gcgr.ready = true; }, 0);
+
+  // =========================
+  // Host detection
+  // =========================
+  const IS_CHATGPT =
+    /(^|\.)chatgpt\.com$/i.test(location.hostname) ||
+    /(^|\.)chat(openai)?\.com$/i.test(location.hostname);
+
+  const IS_GDOC =
+    location.hostname === "docs.google.com" &&
+    location.pathname.startsWith("/document/");
+
+  // =========================
+  // Constants / limits
+  // =========================
+  const EXTRA_DOC_URL =
+    "https://docs.google.com/document/d/1QuS_IJB_wEOQzynJmgd7BWd9cpKcX0i-I3JPPVRSw_I/edit?tab=t.2j1mlepxrxw";
+
+  const CHAT_TITLE_MAXLEN = 80;
+  const TITLE_MAXLEN = 150;
+  const CAUSE_MAXLEN = 1000;
+  const REMEDY_MAXLEN = 1000;
+  const INCREASE_MAXLEN = 3000;
+  const LEDGER_MAXLEN = 1000;
+  const URL_MAXLEN = 1000;
+
+  // Storage keys (keep compatibility)
+  const KEY_V1 = "clientLinks:v1";
+  const KEY_V2 = "clientLinks:v2";
+
+  // Per-thread draft (optional, helps avoid data loss if UI is closed)
+  const KEY_DRAFT_PREFIX = "clientLinks:draft:";
+
+  // =========================
+  // Google Docs helper: jump to end when tm_goto_end=1
+  // =========================
+  if (IS_GDOC) {
+    try {
+      const u = new URL(location.href);
+      if (u.searchParams.get("tm_goto_end") === "1") {
+        u.searchParams.delete("tm_goto_end");
+        try { history.replaceState(null, "", u.toString()); } catch {}
+
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+        (async () => {
+          // Wait for editor surface (Docs uses internal scroll container, not window)
+          let editor = null;
+          for (let i = 0; i < 60; i++) {
+            editor = document.querySelector(".kix-appview-editor");
+            if (editor) break;
+            await sleep(200);
+          }
+          if (!editor) return;
+
+          // Wait for at least one page to render
+          for (let i = 0; i < 60; i++) {
+            if (editor.querySelector(".kix-page")) break;
+            await sleep(200);
+          }
+
+          // Force scroll repeatedly to trigger lazy page loading
+          for (let i = 0; i < 10; i++) {
+            try { editor.scrollTop = editor.scrollHeight; } catch {}
+            await sleep(150);
+          }
+
+          // Final hard scroll
+          try { editor.scrollTo({ top: editor.scrollHeight, behavior: "instant" }); } catch {
+            try { editor.scrollTop = editor.scrollHeight; } catch {}
+          }
+        })().catch(() => {});
+      }
+    } catch {}
+    return; // Do not run panel on Google Docs
+  }
+
+  if (!IS_CHATGPT) return;
+
+  // =========================
+  // Small utilities
+  // =========================
+  function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+  function clampInt(n, min, max, fallback) {
+    const x = parseInt(String(n ?? ""), 10);
+    if (Number.isNaN(x)) return fallback;
+    if (x < min) return min;
+    if (x > max) return max;
+    return x;
+  }
+
+  function oneLine(s) {
+    return String(s || "").replace(/\s+/g, " ").trim();
+  }
+
+  function truncate(s, maxLen) {
+    const t = oneLine(s);
+    if (t.length <= maxLen) return t;
+    return t.slice(0, maxLen).replace(/\s+$/g, "");
+  }
+
+  function safeJsonParse(s, fallback) {
+    try { return JSON.parse(s); } catch { return fallback; }
+  }
+
+  function isPlainObject(x) {
+    return !!x && typeof x === "object" && !Array.isArray(x);
+  }
+
+  // =========================
+  // Thread ID helpers
+  // =========================
+  function getThreadIdFromUrl() {
+    try {
+      const u = new URL(location.href);
+      const parts = u.pathname.split("/").filter(Boolean);
+      // chatgpt.com/c/<id>
+      const idxC = parts.indexOf("c");
+      if (idxC >= 0 && parts[idxC + 1]) return parts[idxC + 1];
+      // chat.openai.com/chat/<id> (legacy)
+      if (parts[0] === "chat" && parts[1]) return parts[1];
+    } catch {}
+    return null;
+  }
+
+  function requireThreadId() {
+    const id = getThreadIdFromUrl();
+    if (!id) {
+      alert("Open a specific ChatGPT conversation first, then use the Client panel.");
+      return null;
+    }
+    return id;
+  }
+
+  function canonicalThreadPath(threadId) {
+    // Prefer /c/<id> on chatgpt.com
+    if (/chatgpt\.com$/i.test(location.hostname)) return "/c/" + threadId;
+    // Legacy
+    return "/chat/" + threadId;
+  }
+
+  // =========================
+  // Storage (v1/v2 compatible)
+  // =========================
+  function loadMap() {
+    const rawV2 = GM_getValue(KEY_V2, "");
+    const v2 = safeJsonParse(rawV2 || "{}", {});
+    if (isPlainObject(v2) && Object.keys(v2).length) return v2;
+
+    const rawV1 = GM_getValue(KEY_V1, "");
+    const v1 = safeJsonParse(rawV1 || "{}", {});
+    if (isPlainObject(v1) && Object.keys(v1).length) {
+      // migrate up
+      try { GM_setValue(KEY_V2, JSON.stringify(v1)); } catch {}
+      return v1;
+    }
+    return {};
+  }
+
+  function saveMap(map) {
+    const json = JSON.stringify(map || {});
+    GM_setValue(KEY_V2, json);
+    // keep KEY_V1 mirrored for backward compatibility
+    try { GM_setValue(KEY_V1, json); } catch {}
+  }
+
+  function loadDraft(threadId) {
+    const raw = GM_getValue(KEY_DRAFT_PREFIX + threadId, "{}");
+    const d = safeJsonParse(raw, {});
+    return isPlainObject(d) ? d : {};
+  }
+
+  function saveDraft(threadId, obj) {
+    try { GM_setValue(KEY_DRAFT_PREFIX + threadId, JSON.stringify(obj || {})); } catch {}
+  }
+
+  function clearDraft(threadId) {
+    try { GM_setValue(KEY_DRAFT_PREFIX + threadId, "{}"); } catch {}
+  }
+
+  // Update entry without destroying unknown keys
+  function patchEntry(threadId, patch) {
+    const map = loadMap();
+    const entry = isPlainObject(map[threadId]) ? map[threadId] : {};
+    map[threadId] = { ...entry, ...patch };
+    saveMap(map);
+    return map[threadId];
+  }
+
+  // =========================
+  // Open logic (COMMS + Drive + Extra)
+  // =========================
+  function isValidDriveFolder(url) {
+    try {
+      const u = new URL(url);
+      if (u.hostname !== "drive.google.com") return false;
+      return /\/drive\/(u\/\d+\/)?folders\//.test(u.pathname);
+    } catch { return false; }
+  }
+
+  function isValidDocsUrl(url) {
+    try {
+      const u = new URL(url);
+      return (u.hostname === "docs.google.com" && u.pathname.startsWith("/document/"));
+    } catch { return false; }
+  }
+
+  function addGotoEnd(url) {
+    try {
+      const u = new URL(url);
+      if (u.hostname === "docs.google.com" && u.pathname.startsWith("/document/")) {
+        u.searchParams.set("tm_goto_end", "1");
+        return u.toString();
+      }
+    } catch {}
+    return url;
+  }
+
+  function openInBackground(url) {
+    if (!url) return;
+    try {
+      if (typeof GM_openInTab === "function") {
+        GM_openInTab(url, { active: false, insert: true });
+      } else {
+        window.open(url, "_blank", "noopener");
+      }
+    } catch {
+      try { window.open(url, "_blank", "noopener"); } catch {}
+    }
+  }
+
+  function openClientDocsForCurrentChat() {
+    const threadId = requireThreadId();
+    if (!threadId) return;
+
+    const map = loadMap();
+    const entry = isPlainObject(map[threadId]) ? map[threadId] : {};
+
+    const commsUrl = (entry.commsUrl || entry.comms || entry.commsDocUrl || "").trim();
+    const folderUrl = (entry.folderUrl || entry.driveFolderUrl || entry.drive || "").trim();
+
+    const urls = [];
+
+    if (commsUrl && isValidDocsUrl(commsUrl)) urls.push(addGotoEnd(commsUrl));
+    if (folderUrl && isValidDriveFolder(folderUrl)) urls.push(folderUrl);
+    if (EXTRA_DOC_URL && isValidDocsUrl(EXTRA_DOC_URL)) urls.push(EXTRA_DOC_URL);
+
+    const seen = new Set();
+    const finalList = [];
+    for (const u of urls) {
+      try {
+        const pu = new URL(u);
+        const key = pu.origin + pu.pathname;
+        if (!seen.has(key)) { seen.add(key); finalList.push(u); }
+      } catch {
+        if (!seen.has(u)) { seen.add(u); finalList.push(u); }
+      }
+    }
+
+    if (!finalList.length) {
+      alert("No valid COMMS or Drive folder saved for this chat. Use Edit to store them.");
+      return;
+    }
+
+    const openBtn = document.getElementById("tm_open_client_docs");
+    if (openBtn) openBtn.setAttribute("data-gcgr-opened", "0");
+
+    finalList.forEach(openInBackground);
+
+    setTimeout(() => {
+      if (openBtn) openBtn.setAttribute("data-gcgr-opened", "1");
+    }, 500);
+  }
+
+  // =========================
+  // UI: floating panel + edit modal
+  // =========================
+  const STATE = {
+    ui: null,
+    currentThreadId: null
+  };
+
+  function ensurePanel() {
+    if (STATE.ui && STATE.ui.host && STATE.ui.host.isConnected) return STATE.ui;
+
+    const host = document.createElement("div");
+    host.style.position = "fixed";
+    host.style.top = "12px";
+    host.style.right = "12px";
+    host.style.zIndex = "2147483647";
+    host.style.pointerEvents = "none";
+    document.body.appendChild(host);
+
+    const shadow = host.attachShadow({ mode: "open" });
+
+    const style = document.createElement("style");
+    style.textContent = `
+      .wrap { pointer-events: auto; font-family: system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Cantarell,Noto Sans,sans-serif; }
+      .card { background:#fff; border:1px solid rgba(0,0,0,0.14); border-radius:12px; box-shadow:0 8px 24px rgba(0,0,0,0.12);
+              padding:10px 12px; display:flex; align-items:center; gap:10px; }
+      .title { font-weight:600; font-size:13px; color:#111; white-space:nowrap; max-width:40vw; overflow:hidden; text-overflow:ellipsis; }
+      .sep { width:1px; height:18px; background:rgba(0,0,0,0.12); }
+      .btn { appearance:none; border:1px solid rgba(0,0,0,0.18); background:#f5f7ff; color:#0b57d0;
+             border-radius:8px; padding:6px 10px; font-size:12px; cursor:pointer; }
+      .btn:hover { background:#eaf0ff; }
+      .muted { color:#666; font-size:12px; }
+
+      .back { position:fixed; inset:0; display:none; align-items:center; justify-content:center; z-index:2147483647;
+              background:rgba(0,0,0,0.25); }
+      .modal { width:min(92vw, 900px); max-height:82vh; overflow:auto; background:#fff; border:1px solid rgba(0,0,0,0.14);
+               border-radius:12px; box-shadow:0 10px 28px rgba(0,0,0,0.20); padding:14px; }
+      .head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; margin-bottom:10px; }
+      .hleft { display:flex; flex-direction:column; gap:6px; min-width:0; }
+      .hright { display:flex; gap:8px; flex-shrink:0; }
+      .h3 { margin:0; font-size:14px; }
+      .hint { margin:0; font-size:12px; color:#555; }
+
+      .grid { display:grid; grid-template-columns:1fr; gap:10px; }
+      .row { display:grid; grid-template-columns:180px 1fr; gap:10px; align-items:start; }
+      .label { font-size:12px; color:#333; padding-top:6px; }
+      .input { width:100%; padding:6px 8px; border:1px solid rgba(0,0,0,0.2); border-radius:8px; font-size:12px; box-sizing:border-box; }
+      .ta { width:100%; min-height:110px; padding:6px 8px; border:1px solid rgba(0,0,0,0.2); border-radius:8px; font-size:12px; resize:vertical; box-sizing:border-box; }
+      .taBig { width:100%; min-height:160px; padding:6px 8px; border:1px solid rgba(0,0,0,0.2); border-radius:8px; font-size:12px; resize:vertical; box-sizing:border-box; }
+
+      .meta { margin-left:190px; font-size:11px; color:#666; }
+
+      .pctWrap { display:grid; grid-template-columns:1fr auto; gap:10px; align-items:center; }
+      .pctBar { width:100%; height:14px; cursor:pointer; }
+      .pctNum { width:82px; padding:4px 6px; border:1px solid rgba(0,0,0,0.2); border-radius:8px; font-size:12px; text-align:right; }
+
+      .checkWrap { display:flex; align-items:center; gap:8px; padding-top:6px; }
+      .check { width:16px; height:16px; }
+
+      .foot { display:flex; justify-content:flex-end; gap:8px; margin-top:12px; padding-top:10px;
+              border-top:1px solid rgba(0,0,0,0.10); position:sticky; bottom:0; background:#fff; }
+    `;
+    shadow.appendChild(style);
+
+    const wrap = document.createElement("div");
+    wrap.className = "wrap";
+
+    const card = document.createElement("div");
+    card.className = "card";
+
+    const title = document.createElement("div");
+    title.className = "title";
+    title.textContent = "Client";
+
+    const openBtn = document.createElement("button");
+    openBtn.className = "btn";
+    openBtn.type = "button";
+    openBtn.textContent = "Open";
+    openBtn.id = "tm_open_client_docs";
+
+    const editBtn = document.createElement("button");
+    editBtn.className = "btn";
+    editBtn.type = "button";
+    editBtn.textContent = "Edit";
+    editBtn.id = "tm_edit_client_data";
+
+    const openNBtn = document.createElement("button");
+    openNBtn.className = "btn";
+    openNBtn.type = "button";
+    openNBtn.textContent = "Open N";
+    openNBtn.id = "tm_open_n_instances";
+
+    const info = document.createElement("span");
+    info.className = "muted";
+    info.textContent = "";
+
+    card.appendChild(title);
+    card.appendChild(sep());
+    card.appendChild(openBtn);
+    card.appendChild(sep());
+    card.appendChild(editBtn);
+    card.appendChild(sep());
+    card.appendChild(openNBtn);
+    card.appendChild(info);
+
+    wrap.appendChild(card);
+
+    // ===== Edit modal =====
+    const back = document.createElement("div");
+    back.className = "back";
+    const modal = document.createElement("div");
+    modal.className = "modal";
+
+    const head = document.createElement("div");
+    head.className = "head";
+
+    const hleft = document.createElement("div");
+    hleft.className = "hleft";
+    const h3 = document.createElement("h3");
+    h3.className = "h3";
+    h3.textContent = "Client data";
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = "Saved per ChatGPT chat (by thread id).";
+
+    hleft.appendChild(h3);
+    hleft.appendChild(hint);
+
+    const hright = document.createElement("div");
+    hright.className = "hright";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.className = "btn";
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "Cancel";
+    const saveBtn = document.createElement("button");
+    saveBtn.className = "btn";
+    saveBtn.type = "button";
+    saveBtn.textContent = "Save";
+    hright.appendChild(cancelBtn);
+    hright.appendChild(saveBtn);
+
+    head.appendChild(hleft);
+    head.appendChild(hright);
+
+    const grid = document.createElement("div");
+    grid.className = "grid";
+
+    const name = mkInputRow(grid, "Client Name", "e.g. Jane Doe <jane@example.com>", CHAT_TITLE_MAXLEN);
+    const title150 = mkInputRow(grid, "1. Title", "Max 150 characters", TITLE_MAXLEN);
+
+    const cause750 = mkTextRow(grid, "2. Cause", "Max 1000 characters", CAUSE_MAXLEN, false);
+    const remedy750 = mkTextRow(grid, "3. Remedy", "Max 1000 characters", REMEDY_MAXLEN, false);
+
+    const prospects = mkProspectsRow(grid, "4. Prospects");
+    const sentBox = mkCheckboxRow(grid, "Sent to Client");
+    const inc3000 = mkTextRow(grid, "5. Increase prospects", "Max 3000 characters", INCREASE_MAXLEN, true);
+    const ledger1000 = mkTextRow(grid, "6. Ledger", "Max 1000 characters", LEDGER_MAXLEN, false);
+
+    const folderUrl = mkInputRow(grid, "Drive folder URL", "https://drive.google.com/drive/folders/...", URL_MAXLEN);
+    const commsUrl = mkInputRow(grid, "COMMS doc URL", "https://docs.google.com/document/...", URL_MAXLEN);
+
+    const foot = document.createElement("div");
+    foot.className = "foot";
+
+    const importBtn = document.createElement("button");
+    importBtn.className = "btn";
+    importBtn.type = "button";
+    importBtn.textContent = "Import All";
+
+    const exportBtn = document.createElement("button");
+    exportBtn.className = "btn";
+    exportBtn.type = "button";
+    exportBtn.textContent = "Export All";
+
+    foot.appendChild(importBtn);
+    foot.appendChild(exportBtn);
+
+    modal.appendChild(head);
+    modal.appendChild(grid);
+    modal.appendChild(foot);
+    back.appendChild(modal);
+    wrap.appendChild(back);
+
+    shadow.appendChild(wrap);
+
+    function sep() {
+      const s = document.createElement("span");
+      s.className = "sep";
+      return s;
+    }
+
+    function mkInputRow(parent, labelText, placeholder, maxLen) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const lab = document.createElement("div");
+      lab.className = "label";
+      lab.textContent = labelText;
+
+      const inp = document.createElement("input");
+      inp.className = "input";
+      inp.type = "text";
+      inp.placeholder = placeholder || "";
+      if (maxLen && maxLen < 5000) inp.maxLength = maxLen;
+
+      row.appendChild(lab);
+      row.appendChild(inp);
+      parent.appendChild(row);
+
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      if (maxLen && maxLen < 5000) meta.textContent = "0/" + maxLen;
+      parent.appendChild(meta);
+
+      inp.addEventListener("input", () => {
+        if (maxLen && maxLen < 5000) meta.textContent = (inp.value || "").length + "/" + maxLen;
+        persistDraftIfOpen();
+      });
+
+      return { inp, meta, maxLen };
+    }
+
+    function mkTextRow(parent, labelText, placeholder, maxLen, big) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const lab = document.createElement("div");
+      lab.className = "label";
+      lab.textContent = labelText;
+
+      const ta = document.createElement("textarea");
+      ta.className = big ? "taBig" : "ta";
+      ta.placeholder = placeholder || "";
+      if (maxLen) ta.maxLength = maxLen;
+
+      row.appendChild(lab);
+      row.appendChild(ta);
+      parent.appendChild(row);
+
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      meta.textContent = "0/" + maxLen;
+      parent.appendChild(meta);
+
+      ta.addEventListener("input", () => {
+        meta.textContent = (ta.value || "").length + "/" + maxLen;
+        persistDraftIfOpen();
+      });
+
+      return { ta, meta, maxLen };
+    }
+
+    function mkProspectsRow(parent, labelText) {
+      const row = document.createElement("div");
+      row.className = "row";
+
+      const lab = document.createElement("div");
+      lab.className = "label";
+      lab.textContent = labelText;
+
+      const wrap2 = document.createElement("div");
+      wrap2.className = "pctWrap";
+
+      const bar = document.createElement("input");
+      bar.className = "pctBar";
+      bar.type = "range";
+      bar.min = "0";
+      bar.max = "100";
+      bar.step = "1";
+      bar.value = "0";
+
+      const num = document.createElement("input");
+      num.className = "pctNum";
+      num.type = "number";
+      num.min = "0";
+      num.max = "100";
+      num.step = "1";
+      num.value = "0";
+
+      wrap2.appendChild(bar);
+      wrap2.appendChild(num);
+
+      row.appendChild(lab);
+      row.appendChild(wrap2);
+      parent.appendChild(row);
+
+      function syncFromBar() {
+        num.value = bar.value;
+        persistDraftIfOpen();
+      }
+      function syncFromNum() {
+        const v = clampInt(num.value, 0, 100, 0);
+        num.value = String(v);
+        bar.value = String(v);
+        persistDraftIfOpen();
+      }
+
+      bar.addEventListener("input", syncFromBar);
+      num.addEventListener("input", syncFromNum);
+
+      return { bar, num };
+    }
+
+    function mkCheckboxRow(parent, labelText) {
+      const row = document.createElement("div");
+      row.className = "row";
+
+      const lab = document.createElement("div");
+      lab.className = "label";
+      lab.textContent = labelText;
+
+      const wrap2 = document.createElement("div");
+      wrap2.className = "checkWrap";
+
+      const chk = document.createElement("input");
+      chk.className = "check";
+      chk.type = "checkbox";
+
+      wrap2.appendChild(chk);
+      row.appendChild(lab);
+      row.appendChild(wrap2);
+      parent.appendChild(row);
+
+      chk.addEventListener("change", () => persistDraftIfOpen());
+
+      return { chk };
+    }
+
+    function updateAllMetas() {
+      name.meta.textContent = name.inp.value.length + "/" + CHAT_TITLE_MAXLEN;
+      title150.meta.textContent = title150.inp.value.length + "/" + TITLE_MAXLEN;
+      cause750.meta.textContent = cause750.ta.value.length + "/" + CAUSE_MAXLEN;
+      remedy750.meta.textContent = remedy750.ta.value.length + "/" + REMEDY_MAXLEN;
+      inc3000.meta.textContent = inc3000.ta.value.length + "/" + INCREASE_MAXLEN;
+      ledger1000.meta.textContent = ledger1000.ta.value.length + "/" + LEDGER_MAXLEN;
+      folderUrl.meta.textContent = folderUrl.inp.value.length + "/" + URL_MAXLEN;
+      commsUrl.meta.textContent = commsUrl.inp.value.length + "/" + URL_MAXLEN;
+    }
+
+    function buildDraftFromInputs() {
+      return {
+        chatName: truncate(name.inp.value, CHAT_TITLE_MAXLEN),
+        title: truncate(title150.inp.value, TITLE_MAXLEN),
+        cause: (cause750.ta.value || "").slice(0, CAUSE_MAXLEN),
+        remedy: (remedy750.ta.value || "").slice(0, REMEDY_MAXLEN),
+        prospects: clampInt(prospects.num.value, 0, 100, 0),
+        sentToClient: !!sentBox.chk.checked,
+        increaseProspects: (inc3000.ta.value || "").slice(0, INCREASE_MAXLEN),
+        ledger: (ledger1000.ta.value || "").slice(0, LEDGER_MAXLEN),
+        folderUrl: ((folderUrl.inp.value || "").trim()).slice(0, URL_MAXLEN),
+        commsUrl: ((commsUrl.inp.value || "").trim()).slice(0, URL_MAXLEN)
+      };
+    }
+
+    function buildPatchFromInputs() {
+      const d = buildDraftFromInputs();
+      return {
+        chatName: d.chatName,
+        label: d.chatName,
+        title: d.title,
+        cause: d.cause,
+        remedy: d.remedy,
+        prospects: d.prospects,
+        pct: d.prospects,
+        sentToClient: d.sentToClient,
+        increaseProspects: d.increaseProspects,
+        ledger: d.ledger,
+        folderUrl: d.folderUrl,
+        commsUrl: d.commsUrl
+      };
+    }
+
+    function pickFirstDefined() {
+      for (let i = 0; i < arguments.length; i++) {
+        const v = arguments[i];
+        if (v !== undefined && v !== null) return v;
+      }
+      return undefined;
+    }
+
+    function normalizeEntryToStableKeys(entry) {
+      if (!isPlainObject(entry)) return {
+        chatName: "",
+        title: "",
+        cause: "",
+        remedy: "",
+        prospects: 0,
+        sentToClient: false,
+        increaseProspects: "",
+        ledger: "",
+        folderUrl: "",
+        commsUrl: ""
+      };
+
+      const chatName = truncate(String(pickFirstDefined(entry.chatName, entry.label, entry.name, "") || ""), CHAT_TITLE_MAXLEN);
+      const title = truncate(String(pickFirstDefined(entry.title, entry.clientTitle, entry.matterTitle, "") || ""), TITLE_MAXLEN);
+      const cause = String(pickFirstDefined(entry.cause, entry.clientCause, entry.whatHappened, "") || "").slice(0, CAUSE_MAXLEN);
+      const remedy = String(pickFirstDefined(entry.remedy, entry.clientRemedy, entry.outcomeWanted, "") || "").slice(0, REMEDY_MAXLEN);
+      const prospects = clampInt(pickFirstDefined(entry.prospects, entry.pct, entry.chance, 0), 0, 100, 0);
+      const sentToClient = !!pickFirstDefined(entry.sentToClient, entry.sent, entry.sentFlag, false);
+      const increaseProspects = String(pickFirstDefined(entry.increaseProspects, entry.increaseProspects, entry.increase, entry.howToIncrease, "") || "").slice(0, INCREASE_MAXLEN);
+      const ledger = String(pickFirstDefined(entry.ledger, entry.ledgerText, entry.ledgerNotes, "") || "").slice(0, LEDGER_MAXLEN);
+      const folderUrl = String(pickFirstDefined(entry.folderUrl, entry.driveFolderUrl, entry.drive, "") || "").trim().slice(0, URL_MAXLEN);
+      const commsUrl = String(pickFirstDefined(entry.commsUrl, entry.comms, entry.commsDocUrl, "") || "").trim().slice(0, URL_MAXLEN);
+
+      return { chatName, title, cause, remedy, prospects, sentToClient, increaseProspects, ledger, folderUrl, commsUrl };
+    }
+
+    function applyStableToInputs(obj) {
+      name.inp.value = truncate(obj.chatName || "", CHAT_TITLE_MAXLEN);
+      title150.inp.value = truncate(obj.title || "", TITLE_MAXLEN);
+      cause750.ta.value = String(obj.cause || "").slice(0, CAUSE_MAXLEN);
+      remedy750.ta.value = String(obj.remedy || "").slice(0, REMEDY_MAXLEN);
+
+      const pct = clampInt(obj.prospects, 0, 100, 0);
+      prospects.bar.value = String(pct);
+      prospects.num.value = String(pct);
+
+      sentBox.chk.checked = !!obj.sentToClient;
+
+      inc3000.ta.value = String(obj.increaseProspects || "").slice(0, INCREASE_MAXLEN);
+      ledger1000.ta.value = String(obj.ledger || "").slice(0, LEDGER_MAXLEN);
+
+      folderUrl.inp.value = String(obj.folderUrl || "").trim().slice(0, URL_MAXLEN);
+      commsUrl.inp.value = String(obj.commsUrl || "").trim().slice(0, URL_MAXLEN);
+
+      updateAllMetas();
+    }
+
+    function openEditor() {
+      const threadId = requireThreadId();
+      if (!threadId) return;
+
+      STATE.currentThreadId = threadId;
+
+      const map = loadMap();
+      const entry = isPlainObject(map[threadId]) ? map[threadId] : {};
+      const draft = loadDraft(threadId);
+
+      const merged = { ...entry, ...draft };
+      const stable = normalizeEntryToStableKeys(merged);
+
+      applyStableToInputs(stable);
+
+      back.style.display = "flex";
+      name.inp.focus();
+    }
+
+    function closeEditor(saved) {
+      const threadId = STATE.currentThreadId;
+      back.style.display = "none";
+      if (saved && threadId) clearDraft(threadId);
+    }
+
+    function persistDraftIfOpen() {
+      if (back.style.display !== "flex") return;
+      const threadId = STATE.currentThreadId || getThreadIdFromUrl();
+      if (!threadId) return;
+
+      const draft = buildDraftFromInputs();
+      saveDraft(threadId, draft);
+    }
+
+    function saveEditor() {
+      const threadId = requireThreadId();
+      if (!threadId) return;
+      STATE.currentThreadId = threadId;
+
+      const patch = buildPatchFromInputs();
+      patchEntry(threadId, patch);
+      closeEditor(true);
+    }
+
+    function exportAllClients() {
+      const map = loadMap();
+      const out = {};
+      for (const k of Object.keys(map || {})) {
+        const stable = normalizeEntryToStableKeys(map[k]);
+        out[k] = stable;
+      }
+      const json = JSON.stringify(out, null, 2);
+
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      const filename =
+        "clientLinks_backup_" +
+        now.getFullYear() + "-" +
+        pad(now.getMonth() + 1) + "-" +
+        pad(now.getDate()) + "_" +
+        pad(now.getHours()) +
+        pad(now.getMinutes()) +
+        pad(now.getSeconds()) +
+        ".json";
+
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }, 100);
+
+      alert("Backup file created: " + filename + "\nCheck your Chrome download folder.");
+    }
+
+    function importAllClients() {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".json,application/json";
+
+      input.addEventListener("change", function () {
+        const file = input.files && input.files[0];
+        if (!file) return;
+
+        const reader = new FileReader();
+        reader.onload = function (e) {
+          let obj;
+          try {
+            obj = JSON.parse(e.target.result);
+          } catch {
+            alert("Import failed: that is not valid JSON.");
+            return;
+          }
+
+          if (!isPlainObject(obj)) {
+            alert("Import failed: JSON must be an object (threadId -> client data).");
+            return;
+          }
+
+          const newMap = {};
+          for (const threadId of Object.keys(obj)) {
+            const v = obj[threadId];
+            if (!isPlainObject(v)) continue;
+            newMap[threadId] = normalizeEntryToStableKeys(v);
+          }
+
+          saveMap(newMap);
+          alert("Client data restored successfully from: " + file.name);
+        };
+
+        reader.readAsText(file);
+      });
+
+      input.click();
+    }
+
+        openBtn.addEventListener("click", () => openClientDocsForCurrentChat());
+    editBtn.addEventListener("click", () => openEditor());
+
+    cancelBtn.addEventListener("click", () => closeEditor(false));
+    saveBtn.addEventListener("click", () => saveEditor());
+    back.addEventListener("click", (e) => { if (e.target === back) closeEditor(false); });
+
+    exportBtn.addEventListener("click", () => exportAllClients());
+    importBtn.addEventListener("click", () => importAllClients());
+
+    openNBtn.addEventListener("click", async () => {
+      const threadId = requireThreadId();
+      if (!threadId) return;
+
+      const raw = prompt("How many instances (tabs) to open for this chat?", "6");
+      if (raw === null) return;
+      const n = clampInt(raw, 1, 12, 3);
+
+      const path = canonicalThreadPath(threadId);
+      for (let i = 0; i < n; i++) {
+        const u = new URL(location.origin + path);
+        u.searchParams.set("tm_run", "1");
+        u.searchParams.set("tm_instance", String(i + 1));
+        openInBackground(u.toString());
+        await sleep(120);
+      }
+    });
+
+    STATE.ui = { host, shadow, openBtn, editBtn, openNBtn, back };
+    return STATE.ui;
+  }
+
+  // =========================
+// Auto-open when launched via Thunderbird (oa_emailId)
+// =========================
+function maybeAutoOpenFromThunderbird() {
+  try {
+    const u = new URL(location.href);
+    const emailId = u.searchParams.get("oa_emailId");
+    if (!emailId) return;
+
+    console.log("[TM] oa_emailId detected → auto-open starting");
+
+    const startedAt = Date.now();
+    const timeoutMs = 60000;
+
+    const timer = setInterval(() => {
+      const threadId = getThreadIdFromUrl();
+
+      if (threadId) {
+        clearInterval(timer);
+
+        // Remove param
+        u.searchParams.delete("oa_emailId");
+        try { history.replaceState(null, "", u.toString()); } catch {}
+
+        // Wait a moment for panel to exist
+        setTimeout(() => {
+          try {
+            openClientDocsForCurrentChat();
+            console.log("[TM] Auto-open executed");
+          } catch (e) {
+            console.error("[TM] Auto-open failed:", e);
+          }
+        }, 1000);
+
+        return;
+      }
+
+      if (Date.now() - startedAt > timeoutMs) {
+        clearInterval(timer);
+      }
+
+    }, 500);
+
+  } catch {}
+}
+
+  // =========================
+  // Resilience: re-create panel on SPA navigation
+  // =========================
+  function tick() {
+    try {
+      if (!STATE.ui || !STATE.ui.host || !STATE.ui.host.isConnected) ensurePanel();
+    } catch {
+      try { ensurePanel(); } catch {}
+    }
+  }
+
+  const mo = new MutationObserver(() => tick());
+  try { mo.observe(document.documentElement, { childList: true, subtree: true }); } catch {}
+  setInterval(() => tick(), 1200);
+
+  tick();
+    maybeAutoOpenFromThunderbird();
+
+})();

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "ChatGPT WS Bridge + Desktop Inventory",
+  "version": "1.0.1",
+  "description": "Connects to local UserAgent WS, reports ChatGPT windows, opens tabs/windows on request.",
+  "permissions": ["tabs", "windows", "alarms"],
+  "host_permissions": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}
